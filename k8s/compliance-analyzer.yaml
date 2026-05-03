@@ -1,0 +1,145 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: compliance-analyzer
+  labels:
+    customer: acme-trading
+    purpose: portfolio-project
+---
+# Anthropic API key — create this Secret out-of-band before applying the rest:
+#   kubectl create secret generic anthropic-api -n compliance-analyzer \
+#     --from-literal=api-key=sk-ant-xxxxx
+# Without it, the backend serves a high-quality canned response (still fully functional).
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  namespace: compliance-analyzer
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: compliance-backend
+  template:
+    metadata:
+      labels:
+        app: compliance-backend
+    spec:
+      containers:
+        - name: backend
+          image: 807291695385.dkr.ecr.us-east-1.amazonaws.com/compliance-analyzer-backend:latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8000
+              name: http
+          env:
+            - name: ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: anthropic-api
+                  key: api-key
+                  optional: true
+            - name: CORS_ORIGINS
+              value: "https://compliance.fabiorollin.com"
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits:   { cpu: 250m, memory: 256Mi }
+          readinessProbe:
+            httpGet: { path: /api/health, port: http }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /api/health, port: http }
+            initialDelaySeconds: 15
+            periodSeconds: 30
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+  namespace: compliance-analyzer
+spec:
+  selector: { app: compliance-backend }
+  ports:
+    - port: 8000
+      targetPort: 8000
+      name: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: compliance-analyzer
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: compliance-frontend
+  template:
+    metadata:
+      labels:
+        app: compliance-frontend
+    spec:
+      containers:
+        - name: frontend
+          image: 807291695385.dkr.ecr.us-east-1.amazonaws.com/compliance-analyzer-frontend:latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8080
+              name: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 101            # nginx user in nginxinc/nginx-unprivileged
+            runAsGroup: 101
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: { cpu: 25m, memory: 32Mi }
+            limits:   { cpu: 100m, memory: 64Mi }
+          readinessProbe:
+            httpGet: { path: /, port: http }
+            initialDelaySeconds: 3
+          livenessProbe:
+            httpGet: { path: /, port: http }
+            initialDelaySeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: compliance-analyzer
+spec:
+  selector: { app: compliance-frontend }
+  ports:
+    - port: 80
+      targetPort: 8080
+      name: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: compliance-analyzer
+  namespace: compliance-analyzer
+  annotations:
+    kubernetes.io/ingress.class: alb
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}, {"HTTPS": 443}]'
+    alb.ingress.kubernetes.io/ssl-redirect: '443'
+    alb.ingress.kubernetes.io/group.name: fabiorollin-shared
+    alb.ingress.kubernetes.io/healthcheck-path: /
+spec:
+  rules:
+    - host: compliance.fabiorollin.com
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service: { name: backend,  port: { number: 8000 } }
+          - path: /
+            pathType: Prefix
+            backend:
+              service: { name: frontend, port: { number: 80 } }
